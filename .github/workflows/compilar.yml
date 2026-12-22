@@ -6,150 +6,121 @@ jobs:
     steps:
       - name: Preparar codigo
         run: |
-          git clone https://github.com/YouSsefDjOGeek/ps3-gippad-gamesir-ge7-se usbid2
-          cd usbid2
+          git clone https://github.com/YouSsefDjOGeek/ps3-gippad-gamesir-ge7-se salida
+          cd salida
           git checkout 284ee87d8ff763b5e6bc00193b9997d9aee3ddc5
-          rm -rf src
+          rm -rf src stub/cellUsbd
           mkdir src
-          sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= usbid2/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= cellUsbd sys_io/' Makefile
-          printf '%s\n' cellMouseInit cellMouseGetInfo > stub/sys_io/sys_io.nids
-          printf '%s\n' cellUsbdRegisterExtraLdd2 cellUsbdUnregisterExtraLdd cellUsbdScanStaticDescriptor > stub/cellUsbd/cellUsbd.nids
+          sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= salida/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= sys_io/' Makefile
+          printf '%s\n' cellPadLddRegisterController cellPadLddUnregisterController cellPadLddGetPortNo cellPadLddDataInsert cellPadSetPortSetting > stub/sys_io/sys_io.nids
           cat > src/main.c <<'FIN'
           #include <stdio.h>
           #include <string.h>
-          #include <ppu-asm.h>
+          #include <ppu-lv2.h>
           #include <sys/moduleexport.h>
           #include <sys/systime.h>
           #include <vsh/vsh.h>
           #include <vsh/plugin.h>
-          #include <usb/usb.h>
-          #include <io/mouse.h>
+          #include <io/pad.h>
 
-          SYS_MODULE_INFO(usbid2, 0, 1, 0);
+          SYS_MODULE_INFO(salida, 0, 1, 0);
           SYS_MODULE_START(plugin_start);
           SYS_MODULE_STOP(plugin_stop);
 
-          typedef struct {
-              const char *name ATTRIBUTE_PRXPTR;
-              opd32 *probe ATTRIBUTE_PRXPTR;
-              opd32 *attach ATTRIBUTE_PRXPTR;
-              opd32 *detach ATTRIBUTE_PRXPTR;
-          } LddOps;
-
-          s32 cellUsbdRegisterExtraLdd2(LddOps *ops, u16 vid, u16 pid_min, u16 pid_max);
-          s32 cellUsbdUnregisterExtraLdd(LddOps *ops);
-          void *cellUsbdScanStaticDescriptor(s32 dev_id, void *ptr, u8 type);
-          s32 cellMouseInit(u32 max);
-          s32 cellMouseGetInfo(mouseInfo *info);
-
-          #define MAXSEEN 16
-          typedef struct { u16 vid, pid; u8 kb, mouse; } Seen;
+          s32 cellPadLddRegisterController(void);
+          s32 cellPadLddUnregisterController(s32 handle);
+          s32 cellPadLddGetPortNo(s32 handle);
+          s32 cellPadLddDataInsert(s32 handle, padData *data);
+          s32 cellPadSetPortSetting(u32 port, u32 setting);
 
           static vsh_plugin_thread worker;
-          /* Makers commonly used in keyboards; 3151 is the mouse, as a control. */
-          static const u16 vendors[] = {
-              0x3151, 0x258a, 0x0c45, 0x04d9, 0x1a2c, 0x320f, 0x1c4f, 0x0416,
-              0x24ae, 0x1ea7, 0x30fa, 0x18f8, 0x04f3, 0x1bcf, 0x093a, 0x25a7,
-              0x2a7a, 0x3299, 0x0461, 0x046a, 0x05ac, 0x248a
-          };
-          #define NV (sizeof(vendors) / sizeof(vendors[0]))
-          static LddOps ops[NV];
-          static char names[NV][8];
-          static int registered[NV];
-          static mouseInfo mi;
-          static Seen seen[MAXSEEN];
-          static volatile int nseen;
+          static u8 reg_data[0x114];
+          static s32 pad = -1;
 
-          /* Only looks at the device and always refuses it, so nothing is taken over. */
-          static s32 on_probe(s32 dev_id)
+          static s32 sc_register(void *data, s32 *handle, u8 type, u32 cap)
           {
-              u8 *dd, *d = NULL;
-              Seen s;
-
-              memset(&s, 0, sizeof(s));
-              dd = cellUsbdScanStaticDescriptor(dev_id, NULL, 1);
-              if (dd == NULL)
-                  return -1;
-              s.vid = dd[8] | (dd[9] << 8);
-              s.pid = dd[10] | (dd[11] << 8);
-              while ((d = cellUsbdScanStaticDescriptor(dev_id, d, 0)) != NULL) {
-                  if (d[1] == 4 && d[5] == 3) {
-                      if (d[7] == 1) s.kb = 1;
-                      if (d[7] == 2) s.mouse = 1;
-                  }
-              }
-              {
-                  int j;
-                  for (j = 0; j < nseen; j++)
-                      if (seen[j].vid == s.vid && seen[j].pid == s.pid)
-                          return -1;
-              }
-              if (nseen < MAXSEEN) {
-                  seen[nseen] = s;
-                  nseen++;
-              }
-              return -1;
+              lv2syscall4(574, (u64)(uintptr_t)data, (u64)(uintptr_t)handle, type, cap);
+              return_to_user_prog(s32);
           }
 
-          static s32 on_attach(s32 dev_id) { return -1; }
-          static s32 on_detach(s32 dev_id) { return 0; }
+          static s32 sc_insert_mode(s32 handle, u16 addr, u32 *mode, u8 size)
+          {
+              lv2syscall4(573, (u64)(u32)handle, addr, (u64)(uintptr_t)mode, size);
+              return_to_user_prog(s32);
+          }
+
+          static int wait_ms(vsh_plugin_thread *t, int ms)
+          {
+              for (; ms > 0 && !vshPluginShouldStop(t); ms -= 50)
+                  sysUsleep(50 * 1000);
+              return !vshPluginShouldStop(t);
+          }
 
           static void run(vsh_plugin_thread *t)
           {
-              char text[128];
-              int i, shown = 0, ticks = 0;
-              s32 r;
+              padData d;
+              u32 mode = 1;
+              s32 h = -1, port;
+              int cycle, i;
 
-              for (i = 0; i < 100 && !vshPluginShouldStop(t); i++)
-                  sysUsleep(100 * 1000);
-              if (vshPluginShouldStop(t))
+              if (!wait_ms(t, 10000))
                   return;
 
-              cellMouseInit(2);
-              r = 0;
-              for (i = 0; i < (int)NV; i++) {
-                  s32 e;
-                  snprintf(names[i], sizeof(names[i]), "id%02d", i);
-                  ops[i].name = names[i];
-                  ops[i].probe = (opd32 *)__get_opd32(on_probe);
-                  ops[i].attach = (opd32 *)__get_opd32(on_attach);
-                  ops[i].detach = (opd32 *)__get_opd32(on_detach);
-                  e = cellUsbdRegisterExtraLdd2(&ops[i], vendors[i], 0x0000, 0xffff);
-                  registered[i] = (e == 0);
-                  if (e == 0)
-                      r++;
+              memset(reg_data, 0, sizeof(reg_data));
+              sc_register(reg_data, &h, 5, 0xFFFF << 1);
+              wait_ms(t, 100);
+              if (h < 0)
+                  h = cellPadLddRegisterController();
+              if (h < 0) {
+                  vshNotify("SALIDA error al crear el mando");
+                  return;
               }
-              snprintf(text, sizeof(text), "USBID2 listo (%d de %d). Desconecta y conecta", (int)r, (int)NV);
-              vshNotify(text);
+              pad = h;
+              sc_insert_mode(pad, 0x100, &mode, 4);
+              port = cellPadLddGetPortNo(pad);
+              if (port >= 0)
+                  cellPadSetPortSetting((u32)port, PAD_SETTINGS_PRESS_ON | PAD_SETTINGS_SENSOR_ON);
+              vshNotify("SALIDA prueba en 5 segundos. Entra a la partida ya");
+              if (!wait_ms(t, 5000))
+                  goto done;
 
-              while (!vshPluginShouldStop(t)) {
-                  if (shown < nseen) {
-                      Seen *s = &seen[shown++];
-                      snprintf(text, sizeof(text), "USBID2 %04x:%04x teclado %d raton %d", s->vid, s->pid, s->kb, s->mouse);
-                      vshNotify(text);
-                      for (i = 0; i < 50 && !vshPluginShouldStop(t); i++)
-                          sysUsleep(100 * 1000);
+              for (cycle = 0; cycle < 6 && !vshPluginShouldStop(t); cycle++) {
+                  vshNotify("SALIDA empujando adelante 8 s");
+                  for (i = 0; i < 160 && !vshPluginShouldStop(t); i++) {
+                      memset(&d, 0, sizeof(d));
+                      d.len = 24;
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_X] = 0x80;
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y] = 0x01;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_X] = 0x200;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_Y] = 0x200;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_Z] = 0x200;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_G] = 0x200;
+                      cellPadLddDataInsert(pad, &d);
+                      wait_ms(t, 50);
                   }
-                  /* The system mouse driver also reports the ids: show them every 30 s. */
-                  if (++ticks >= 300) {
-                      ticks = 0;
-                      memset(&mi, 0, sizeof(mi));
-                      cellMouseGetInfo(&mi);
-                      if (mi.status[0] == 1) {
-                          snprintf(text, sizeof(text), "USBID2 raton del sistema %04x:%04x", mi.vendor_id[0], mi.product_id[0]);
-                          vshNotify(text);
-                      }
+                  vshNotify("SALIDA soltando 4 s");
+                  for (i = 0; i < 80 && !vshPluginShouldStop(t); i++) {
+                      memset(&d, 0, sizeof(d));
+                      d.len = 24;
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_X] = 0x80;
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y] = 0x80;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_X] = 0x200;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_Y] = 0x200;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_Z] = 0x200;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_G] = 0x200;
+                      cellPadLddDataInsert(pad, &d);
+                      wait_ms(t, 50);
                   }
-                  sysUsleep(100 * 1000);
               }
-              for (i = 0; i < (int)NV; i++)
-                  if (registered[i])
-                      cellUsbdUnregisterExtraLdd(&ops[i]);
+              vshNotify("SALIDA prueba terminada");
+          done:
+              cellPadLddUnregisterController(pad);
+              pad = -1;
           }
 
           int plugin_start(size_t args, void *argp)
           {
-              vshPluginThreadStart(&worker, run, 1000, 0x4000, "usbid2");
+              vshPluginThreadStart(&worker, run, 1000, 0x4000, "salida");
               return SYS_PRX_RESIDENT;
           }
 
@@ -162,7 +133,7 @@ jobs:
       - name: Compilar
         run: |
           mkdir out
-          docker run --rm -v "$PWD/usbid2:/src" -v "$PWD/out:/out" --entrypoint sh hldtux/ps3dev -ec '
+          docker run --rm -v "$PWD/salida:/src" -v "$PWD/out:/out" --entrypoint sh hldtux/ps3dev -ec '
             if command -v apt-get >/dev/null; then
               apt-get update
               apt-get install -y git build-essential libelf-dev libgmp-dev libssl-dev zlib1g-dev python3
@@ -177,10 +148,10 @@ jobs:
             make install-ctrl && make && make install
             cd /src
             make
-            cp usbid2.sprx /out/
+            cp salida.sprx /out/
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: usbid2
+          name: salida
           path: out/
           if-no-files-found: error
