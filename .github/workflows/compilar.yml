@@ -1,0 +1,134 @@
+name: compilar
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Preparar codigo
+        run: |
+          git clone https://github.com/YouSsefDjOGeek/ps3-gippad-gamesir-ge7-se kbtest
+          cd kbtest
+          git checkout 284ee87d8ff763b5e6bc00193b9997d9aee3ddc5
+          rm -rf src stub/cellUsbd
+          mkdir src
+          sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= kbtest/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= sys_io/' Makefile
+          printf '%s\n' cellKbInit cellKbGetInfo cellKbRead cellKbSetReadMode cellKbSetCodeType cellMouseInit cellMouseGetInfo cellMouseGetData > stub/sys_io/sys_io.nids
+          cat > src/main.c <<'FIN'
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/moduleexport.h>
+          #include <sys/systime.h>
+          #include <vsh/vsh.h>
+          #include <vsh/plugin.h>
+          #include <io/kb.h>
+          #include <io/mouse.h>
+
+          SYS_MODULE_INFO(kbtest, 0, 1, 0);
+          SYS_MODULE_START(plugin_start);
+          SYS_MODULE_STOP(plugin_stop);
+
+          s32 cellKbInit(u32 max);
+          s32 cellKbGetInfo(KbInfo *info);
+          s32 cellKbRead(u32 port, KbData *data);
+          s32 cellKbSetReadMode(u32 port, u32 mode);
+          s32 cellKbSetCodeType(u32 port, u32 type);
+          s32 cellMouseInit(u32 max);
+          s32 cellMouseGetInfo(mouseInfo *info);
+          s32 cellMouseGetData(u32 port, mouseData *data);
+
+          static vsh_plugin_thread worker;
+          static KbInfo kbi;
+          static mouseInfo mi;
+          static KbData kd;
+
+          static void run(vsh_plugin_thread *t)
+          {
+              char text[128];
+              mouseData md;
+              int i, ticks = 0, kb_wait = 0, mouse_wait = 0;
+              s32 rk, rm;
+
+              for (i = 0; i < 100 && !vshPluginShouldStop(t); i++)
+                  sysUsleep(100 * 1000);
+              if (vshPluginShouldStop(t))
+                  return;
+
+              rk = cellKbInit(2);
+              rm = cellMouseInit(2);
+              snprintf(text, sizeof(text), "KBTEST init teclado %08x raton %08x", (unsigned)rk, (unsigned)rm);
+              vshNotify(text);
+
+              while (!vshPluginShouldStop(t)) {
+                  memset(&kbi, 0, sizeof(kbi));
+                  memset(&mi, 0, sizeof(mi));
+                  cellKbGetInfo(&kbi);
+                  cellMouseGetInfo(&mi);
+
+                  if (++ticks == 150) {
+                      snprintf(text, sizeof(text), "KBTEST conectados: teclado %u raton %u", (unsigned)kbi.connected, (unsigned)mi.connected);
+                      vshNotify(text);
+                  }
+
+                  if (kbi.status[0] == 1) {
+                      cellKbSetReadMode(0, 1);
+                      cellKbSetCodeType(0, 0);
+                      memset(&kd, 0, sizeof(kd));
+                      if (cellKbRead(0, &kd) == 0 && kd.nb_keycode > 0 && kd.keycode[0] != 0 && kb_wait == 0) {
+                          snprintf(text, sizeof(text), "KBTEST tecla %04x", (unsigned)kd.keycode[0]);
+                          vshNotify(text);
+                          kb_wait = 250;
+                      }
+                  }
+
+                  if (mi.status[0] == 1) {
+                      memset(&md, 0, sizeof(md));
+                      if (cellMouseGetData(0, &md) == 0 && md.update && (md.x_axis || md.y_axis || md.buttons) && mouse_wait == 0) {
+                          snprintf(text, sizeof(text), "KBTEST raton x %d y %d botones %u", md.x_axis, md.y_axis, md.buttons);
+                          vshNotify(text);
+                          mouse_wait = 250;
+                      }
+                  }
+
+                  if (kb_wait > 0) kb_wait--;
+                  if (mouse_wait > 0) mouse_wait--;
+                  sysUsleep(20 * 1000);
+              }
+          }
+
+          int plugin_start(size_t args, void *argp)
+          {
+              vshPluginThreadStart(&worker, run, 1000, 0x4000, "kbtest");
+              return SYS_PRX_RESIDENT;
+          }
+
+          int plugin_stop(size_t args, void *argp)
+          {
+              vshPluginThreadStop(&worker);
+              return SYS_PRX_STOP_OK;
+          }
+          FIN
+      - name: Compilar
+        run: |
+          mkdir out
+          docker run --rm -v "$PWD/kbtest:/src" -v "$PWD/out:/out" --entrypoint sh hldtux/ps3dev -ec '
+            if command -v apt-get >/dev/null; then
+              apt-get update
+              apt-get install -y git build-essential libelf-dev libgmp-dev libssl-dev zlib1g-dev python3
+            else
+              apk add git build-base elfutils-dev gmp-dev openssl-dev zlib-dev python3 bash
+            fi
+            export PS3DEV=${PS3DEV:-/usr/local/ps3dev}
+            export PSL1GHT=${PSL1GHT:-$PS3DEV}
+            export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin
+            git clone --depth 1 https://github.com/ps3dev/PSL1GHT /tmp/p
+            cd /tmp/p
+            make install-ctrl && make && make install
+            cd /src
+            make
+            cp kbtest.sprx /out/
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kbtest
+          path: out/
+          if-no-files-found: error
