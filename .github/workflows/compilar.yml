@@ -12,7 +12,7 @@ jobs:
           rm -rf src stub/cellUsbd
           mkdir src
           sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= kbm/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= sys_io/' Makefile
-          printf '%s\n' cellKbInit cellKbGetInfo cellKbRead cellKbSetReadMode cellKbSetCodeType cellMouseInit cellMouseGetInfo cellMouseGetDataList cellPadLddRegisterController cellPadLddUnregisterController cellPadLddGetPortNo cellPadLddDataInsert cellPadSetPortSetting > stub/sys_io/sys_io.nids
+          printf '%s\n' cellKbInit cellKbGetInfo cellKbRead cellKbSetReadMode cellKbSetCodeType cellKbGetConfiguration cellMouseInit cellMouseGetInfo cellMouseGetDataList cellPadLddRegisterController cellPadLddUnregisterController cellPadLddGetPortNo cellPadLddDataInsert cellPadSetPortSetting > stub/sys_io/sys_io.nids
           cat > src/main.c <<'FIN'
           #include <stdio.h>
           #include <string.h>
@@ -34,6 +34,7 @@ jobs:
           s32 cellKbRead(u32 port, KbData *data);
           s32 cellKbSetReadMode(u32 port, u32 mode);
           s32 cellKbSetCodeType(u32 port, u32 type);
+          s32 cellKbGetConfiguration(u32 port, KbConfig *config);
           s32 cellMouseInit(u32 max);
           s32 cellMouseGetInfo(mouseInfo *info);
           s32 cellMouseGetDataList(u32 port, mouseDataList *list);
@@ -125,8 +126,15 @@ jobs:
                       memset(&state[p], 0, sizeof(state[p]));
                       continue;
                   }
-                  cellKbSetReadMode(p, 1);
-                  cellKbSetCodeType(p, 0);
+                  {
+                      KbConfig cfg;
+                      memset(&cfg, 0xff, sizeof(cfg));
+                      cellKbGetConfiguration(p, &cfg);
+                      if (cfg.rmode != 1)
+                          cellKbSetReadMode(p, 1);
+                      if (cfg.codetype != 0)
+                          cellKbSetCodeType(p, 0);
+                  }
                   memset(&kd, 0, sizeof(kd));
                   if (cellKbRead(p, &kd) == 0 && kd.nb_keycode > 0)
                       state[p] = kd;
