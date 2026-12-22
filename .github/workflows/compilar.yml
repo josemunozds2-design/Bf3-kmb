@@ -1,0 +1,31 @@
+name: compilar
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compilar plugin de ejemplo
+        run: |
+          mkdir out
+          docker run --rm -v "$PWD/out:/out" --entrypoint sh hldtux/ps3dev -ec '
+            if command -v apt-get >/dev/null; then
+              apt-get update
+              apt-get install -y git build-essential libelf-dev libgmp-dev libssl-dev zlib1g-dev python3
+            else
+              apk add git build-base elfutils-dev gmp-dev openssl-dev zlib-dev python3 bash
+            fi
+            export PS3DEV=${PS3DEV:-/usr/local/ps3dev}
+            export PSL1GHT=${PSL1GHT:-$PS3DEV}
+            export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin
+            git clone --depth 1 https://github.com/ps3dev/PSL1GHT /tmp/p
+            cd /tmp/p
+            make install-ctrl && make && make install
+            cd "$(find /tmp/p -type d -name vsh-plugin | head -n1)"
+            make
+            find . -name "*.sprx" -exec cp {} /out/ \;
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin
+          path: out/
+          if-no-files-found: error
