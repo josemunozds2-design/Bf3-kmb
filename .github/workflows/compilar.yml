@@ -6,302 +6,103 @@ jobs:
     steps:
       - name: Preparar codigo
         run: |
-          git clone https://github.com/YouSsefDjOGeek/ps3-gippad-gamesir-ge7-se kbmauto
-          cd kbmauto
+          git clone https://github.com/YouSsefDjOGeek/ps3-gippad-gamesir-ge7-se inlog
+          cd inlog
           git checkout 284ee87d8ff763b5e6bc00193b9997d9aee3ddc5
           rm -rf src stub/cellUsbd
           mkdir src
-          sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= kbmauto/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= sys_io/' Makefile
-          printf '%s\n' cellKbInit cellKbGetInfo cellKbRead cellKbSetReadMode cellKbSetCodeType cellKbGetConfiguration cellMouseInit cellMouseGetInfo cellMouseGetDataList cellPadLddRegisterController cellPadLddUnregisterController cellPadLddGetPortNo cellPadLddDataInsert cellPadSetPortSetting > stub/sys_io/sys_io.nids
+          sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= inlog/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= sys_io/' Makefile
+          printf '%s\n' cellKbInit cellKbGetInfo cellKbRead cellMouseInit cellMouseGetInfo > stub/sys_io/sys_io.nids
           cat > src/main.c <<'FIN'
           #include <stdio.h>
           #include <string.h>
           #include <ppu-lv2.h>
+          #include <sys/file.h>
           #include <sys/moduleexport.h>
           #include <sys/systime.h>
           #include <vsh/vsh.h>
           #include <vsh/plugin.h>
           #include <io/kb.h>
           #include <io/mouse.h>
-          #include <io/pad.h>
 
-          SYS_MODULE_INFO(kbmauto, 0, 1, 0);
+          SYS_MODULE_INFO(inlog, 0, 1, 0);
           SYS_MODULE_START(plugin_start);
           SYS_MODULE_STOP(plugin_stop);
 
           s32 cellKbInit(u32 max);
           s32 cellKbGetInfo(KbInfo *info);
           s32 cellKbRead(u32 port, KbData *data);
-          s32 cellKbSetReadMode(u32 port, u32 mode);
-          s32 cellKbSetCodeType(u32 port, u32 type);
-          s32 cellKbGetConfiguration(u32 port, KbConfig *config);
           s32 cellMouseInit(u32 max);
           s32 cellMouseGetInfo(mouseInfo *info);
-          s32 cellMouseGetDataList(u32 port, mouseDataList *list);
-          s32 cellPadLddRegisterController(void);
-          s32 cellPadLddUnregisterController(s32 handle);
-          s32 cellPadLddGetPortNo(s32 handle);
-          s32 cellPadLddDataInsert(s32 handle, padData *data);
-          s32 cellPadSetPortSetting(u32 port, u32 setting);
 
-          #define NKB 7
-          #define LDD_PS (1 << 0)
+          #define LOGPATH "/dev_hdd0/plugins/inlog.txt"
 
           static vsh_plugin_thread worker;
-          static KbInfo kbi;
-          static mouseInfo mi;
-          static KbData kd;
-          static KbData state[NKB];
-          static mouseDataList ml;
-          static u8 reg_data[0x114];
-          static s32 pad = -1;
 
-          static void say(const char *fmt, int a)
+          static void put(const char *line)
           {
-              char text[128];
-              snprintf(text, sizeof(text), fmt, a);
-              vshNotify(text);
-          }
+              s32 fd;
+              u64 w = 0;
 
-          static s32 sc_register(void *data, s32 *handle, u8 type, u32 cap)
-          {
-              lv2syscall4(574, (u64)(uintptr_t)data, (u64)(uintptr_t)handle, type, cap);
-              return_to_user_prog(s32);
-          }
-
-          static s32 sc_insert_mode(s32 handle, u16 addr, u32 *mode, u8 size)
-          {
-              lv2syscall4(573, (u64)(u32)handle, addr, (u64)(uintptr_t)mode, size);
-              return_to_user_prog(s32);
-          }
-
-          static void pad_on(void)
-          {
-              u32 mode = 1;
-              s32 h = -1, port;
-
-              memset(reg_data, 0, sizeof(reg_data));
-              sc_register(reg_data, &h, 5, 0xFFFF << 1);
-              sysUsleep(100 * 1000);
-              if (h < 0)
-                  h = cellPadLddRegisterController();
-              if (h < 0) {
-                  say("KBM error al crear mando %08x", h);
+              if (sysLv2FsOpen(LOGPATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND, &fd, 0666, NULL, 0) != 0)
                   return;
-              }
-              pad = h;
-              sc_insert_mode(pad, 0x100, &mode, 4);
-              port = cellPadLddGetPortNo(pad);
-              if (port >= 0)
-                  cellPadSetPortSetting(port, PAD_SETTINGS_PRESS_ON | PAD_SETTINGS_SENSOR_ON);
-              say("KBM ACTIVADO, mando numero %d", port + 1);
-          }
-
-          static void pad_off(void)
-          {
-              if (pad < 0)
-                  return;
-              cellPadLddUnregisterController(pad);
-              pad = -1;
-          }
-
-          /* Is this raw key code held on any keyboard? */
-          static int key(u16 code)
-          {
-              int p, i;
-              for (p = 0; p < NKB; p++)
-                  for (i = 0; i < state[p].nb_keycode && i < MAX_KEYCODES; i++)
-                      if ((state[p].keycode[i] & 0xff) == code)
-                          return 1;
-              return 0;
-          }
-
-          static void read_keyboards(void)
-          {
-              int p;
-              memset(&kbi, 0, sizeof(kbi));
-              cellKbGetInfo(&kbi);
-              for (p = 0; p < NKB; p++) {
-                  if (kbi.status[p] != 1) {
-                      memset(&state[p], 0, sizeof(state[p]));
-                      continue;
-                  }
-                  {
-                      KbConfig cfg;
-                      memset(&cfg, 0xff, sizeof(cfg));
-                      cellKbGetConfiguration(p, &cfg);
-                      if (cfg.rmode != 1)
-                          cellKbSetReadMode(p, 1);
-                      if (cfg.codetype != 0)
-                          cellKbSetCodeType(p, 0);
-                  }
-                  memset(&kd, 0, sizeof(kd));
-                  if (cellKbRead(p, &kd) == 0 && kd.nb_keycode > 0)
-                      state[p] = kd;
-              }
-          }
-
-          static int isqrt(int n)
-          {
-              int r = 0;
-              while ((r + 1) * (r + 1) <= n)
-                  r++;
-              return r;
-          }
-
-          static u8 clamp_axis(int v)
-          {
-              v += 128;
-              return (u8)(v < 0 ? 0 : v > 255 ? 255 : v);
-          }
-
-          static void press(padData *d, int group, u16 bit, int pressure, int on)
-          {
-              if (!on)
-                  return;
-              d->button[group] |= bit;
-              if (pressure >= 0)
-                  d->button[pressure] = 0xff;
+              sysLv2FsWrite(fd, line, strlen(line), &w);
+              sysLv2FsClose(fd);
           }
 
           static void run(vsh_plugin_thread *t)
           {
-              padData d;
-              int i, p, dx, dy, px = 0, py = 0;
-              int sens = 8, dead = 30;
-              int buttons = 0, wheel_ticks = 0;
-              int f7 = 0, f8 = 0, f9 = 0, f10 = 0, f12 = 0;
+              KbInfo ki, pki;
+              mouseInfo mi, pmi;
+              KbData kd;
+              char line[200];
+              int i, tick = 0, changed, have_prev = 0;
+              u32 ks = 9, kinfo = 9, ms = 9, minfo = 9;
 
               for (i = 0; i < 100 && !vshPluginShouldStop(t); i++)
                   sysUsleep(100 * 1000);
               if (vshPluginShouldStop(t))
                   return;
 
-              cellKbInit(NKB);
+              cellKbInit(7);
               cellMouseInit(2);
-              vshNotify("KBM listo. Activando solo en 5 segundos");
-              for (i = 0; i < 50 && !vshPluginShouldStop(t); i++)
-                  sysUsleep(100 * 1000);
-              if (!vshPluginShouldStop(t))
-                  pad_on();
+              put("--- inicio del registro ---\n");
 
               while (!vshPluginShouldStop(t)) {
-                  int ctrl = 0, shift = 0, now;
+                  int keys = -1;
 
-                  read_keyboards();
-
-                  dx = dy = 0;
+                  memset(&ki, 0, sizeof(ki));
                   memset(&mi, 0, sizeof(mi));
+                  cellKbGetInfo(&ki);
                   cellMouseGetInfo(&mi);
-                  for (p = 0; p < 2; p++) {
-                      if (mi.status[p] != 1)
-                          continue;
-                      memset(&ml, 0, sizeof(ml));
-                      if (cellMouseGetDataList(p, &ml) != 0)
-                          continue;
-                      for (i = 0; i < (int)ml.count && i < MOUSE_MAX_DATA_LIST; i++) {
-                          dx += ml.list[i].x_axis;
-                          dy += ml.list[i].y_axis;
-                          buttons = ml.list[i].buttons;
-                          if (ml.list[i].wheel)
-                              wheel_ticks = 8;
-                      }
+                  if (ki.status[0] == 1) {
+                      memset(&kd, 0, sizeof(kd));
+                      if (cellKbRead(0, &kd) == 0)
+                          keys = kd.nb_keycode;
                   }
 
-                  now = key(0x45);
-                  if (now && !f12) {
-                      if (pad < 0) {
-                          pad_on();
-                      } else {
-                          pad_off();
-                          vshNotify("KBM DESACTIVADO");
-                      }
+                  changed = !have_prev || ki.status[0] != ks || ki.info != kinfo || mi.status[0] != ms || mi.info != minfo;
+                  if (changed || tick % 20 == 0) {
+                      snprintf(line, sizeof(line),
+                          "t=%ds teclado: conectado=%u status=%u info=0x%x teclas=%d | raton: conectado=%u status=%u info=0x%x\n",
+                          tick / 2, (unsigned)ki.connected, (unsigned)ki.status[0], (unsigned)ki.info, keys,
+                          (unsigned)mi.connected, (unsigned)mi.status[0], (unsigned)mi.info);
+                      put(line);
                   }
-                  f12 = now;
-
-                  now = key(0x42);
-                  if (now && !f9 && sens > 1) say("KBM sensibilidad %d", --sens);
-                  f9 = now;
-                  now = key(0x43);
-                  if (now && !f10 && sens < 40) say("KBM sensibilidad %d", ++sens);
-                  f10 = now;
-                  now = key(0x40);
-                  if (now && !f7 && dead > 0) say("KBM zona muerta %d", dead -= 5);
-                  f7 = now;
-                  now = key(0x41);
-                  if (now && !f8 && dead < 80) say("KBM zona muerta %d", dead += 5);
-                  f8 = now;
-
-                  if (pad >= 0) {
-                      int mx = (dx + px) / 2, my = (dy + py) / 2;
-                      int lx = 0, ly = 0, rx = 0, ry = 0;
-                      int len = isqrt(mx * mx + my * my);
-
-                      memset(&d, 0, sizeof(d));
-                      d.len = 24;
-
-                      for (p = 0; p < NKB; p++) {
-                          u32 m = state[p].mkey._KbMkeyU.mkeys;
-                          if (m & 0x11) ctrl = 1;
-                          if (m & 0x22) shift = 1;
-                      }
-
-                      if (key(0x04)) lx -= 127;
-                      if (key(0x07)) lx += 127;
-                      if (key(0x1a)) ly -= 127;
-                      if (key(0x16)) ly += 127;
-
-                      if (len > 0) {
-                          int out = dead + len * sens;
-                          if (out > 127) out = 127;
-                          rx = mx * out / len;
-                          ry = my * out / len;
-                      }
-
-                      if (key(0x44)) d.button[0] |= LDD_PS;
-
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL1, PAD_CTRL_SELECT, -1, key(0x2b));
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL1, PAD_CTRL_START, -1, key(0x29));
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL1, PAD_CTRL_L3, -1, shift);
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL1, PAD_CTRL_R3, -1, key(0x09) || (buttons & 4));
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL1, PAD_CTRL_UP, PAD_BUTTON_OFFSET_PRESS_UP, key(0x52));
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL1, PAD_CTRL_DOWN, PAD_BUTTON_OFFSET_PRESS_DOWN, key(0x51));
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL1, PAD_CTRL_LEFT, PAD_BUTTON_OFFSET_PRESS_LEFT, key(0x50));
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL1, PAD_CTRL_RIGHT, PAD_BUTTON_OFFSET_PRESS_RIGHT, key(0x4f));
-
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_CROSS, PAD_BUTTON_OFFSET_PRESS_CROSS, key(0x2c) || key(0x28));
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_CIRCLE, PAD_BUTTON_OFFSET_PRESS_CIRCLE, ctrl || key(0x06) || key(0x2a));
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_SQUARE, PAD_BUTTON_OFFSET_PRESS_SQUARE, key(0x15) || key(0x08));
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_TRIANGLE, PAD_BUTTON_OFFSET_PRESS_TRIANGLE, key(0x14) || wheel_ticks > 0);
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_R1, PAD_BUTTON_OFFSET_PRESS_R1, buttons & 1);
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_L1, PAD_BUTTON_OFFSET_PRESS_L1, buttons & 2);
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_R2, PAD_BUTTON_OFFSET_PRESS_R2, key(0x0a));
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_L2, PAD_BUTTON_OFFSET_PRESS_L2, key(0x19));
-
-                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_X] = clamp_axis(lx);
-                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y] = clamp_axis(ly);
-                      d.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X] = clamp_axis(rx);
-                      d.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y] = clamp_axis(ry);
-                      d.button[PAD_BUTTON_OFFSET_SENSOR_X] = 0x200;
-                      d.button[PAD_BUTTON_OFFSET_SENSOR_Y] = 0x200;
-                      d.button[PAD_BUTTON_OFFSET_SENSOR_Z] = 0x200;
-                      d.button[PAD_BUTTON_OFFSET_SENSOR_G] = 0x200;
-
-                      cellPadLddDataInsert(pad, &d);
-                  }
-
-                  px = dx;
-                  py = dy;
-                  if (wheel_ticks > 0)
-                      wheel_ticks--;
-                  sysUsleep(10 * 1000);
+                  ks = ki.status[0];
+                  kinfo = ki.info;
+                  ms = mi.status[0];
+                  minfo = mi.info;
+                  have_prev = 1;
+                  tick++;
+                  sysUsleep(500 * 1000);
               }
-              pad_off();
+              put("--- fin del registro ---\n");
           }
 
           int plugin_start(size_t args, void *argp)
           {
-              vshPluginThreadStart(&worker, run, 1000, 0x4000, "kbm");
+              vshPluginThreadStart(&worker, run, 1000, 0x4000, "inlog");
               return SYS_PRX_RESIDENT;
           }
 
@@ -314,7 +115,7 @@ jobs:
       - name: Compilar
         run: |
           mkdir out
-          docker run --rm -v "$PWD/kbmauto:/src" -v "$PWD/out:/out" --entrypoint sh hldtux/ps3dev -ec '
+          docker run --rm -v "$PWD/inlog:/src" -v "$PWD/out:/out" --entrypoint sh hldtux/ps3dev -ec '
             if command -v apt-get >/dev/null; then
               apt-get update
               apt-get install -y git build-essential libelf-dev libgmp-dev libssl-dev zlib1g-dev python3
@@ -329,10 +130,10 @@ jobs:
             make install-ctrl && make && make install
             cd /src
             make
-            cp kbmauto.sprx /out/
+            cp inlog.sprx /out/
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: kbmauto
+          name: inlog
           path: out/
           if-no-files-found: error
