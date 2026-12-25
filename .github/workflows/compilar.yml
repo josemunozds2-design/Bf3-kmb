@@ -1,139 +1,119 @@
-name: compilar
-on: [push, workflow_dispatch]
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Preparar codigo
-        run: |
-          git clone https://github.com/YouSsefDjOGeek/ps3-gippad-gamesir-ge7-se inlog
-          cd inlog
-          git checkout 284ee87d8ff763b5e6bc00193b9997d9aee3ddc5
-          rm -rf src stub/cellUsbd
-          mkdir src
-          sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= inlog/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= sys_io/' Makefile
-          printf '%s\n' cellKbInit cellKbGetInfo cellKbRead cellMouseInit cellMouseGetInfo > stub/sys_io/sys_io.nids
-          cat > src/main.c <<'FIN'
-          #include <stdio.h>
-          #include <string.h>
-          #include <ppu-lv2.h>
-          #include <sys/file.h>
-          #include <sys/moduleexport.h>
-          #include <sys/systime.h>
-          #include <vsh/vsh.h>
-          #include <vsh/plugin.h>
-          #include <io/kb.h>
-          #include <io/mouse.h>
+#include <stdio.h>
+#include <string.h>
+#include <ppu-asm.h>
+#include <sys/moduleexport.h>
+#include <sys/systime.h>
+#include <vsh/vsh.h>
+#include <vsh/plugin.h>
+#include <usb/usb.h>
+#include <io/mouse.h>
 
-          SYS_MODULE_INFO(inlog, 0, 1, 0);
-          SYS_MODULE_START(plugin_start);
-          SYS_MODULE_STOP(plugin_stop);
+SYS_MODULE_INFO(universal, 0, 1, 0);
+SYS_MODULE_START(plugin_start);
+SYS_MODULE_STOP(plugin_stop);
 
-          s32 cellKbInit(u32 max);
-          s32 cellKbGetInfo(KbInfo *info);
-          s32 cellKbRead(u32 port, KbData *data);
-          s32 cellMouseInit(u32 max);
-          s32 cellMouseGetInfo(mouseInfo *info);
+typedef struct {
+    const char *name ATTRIBUTE_PRXPTR;
+    opd32 *probe ATTRIBUTE_PRXPTR;
+    opd32 *attach ATTRIBUTE_PRXPTR;
+    opd32 *detach ATTRIBUTE_PRXPTR;
+} LddOps;
 
-          #define LOGPATH "/dev_hdd0/plugins/inlog.txt"
+s32 cellUsbdRegisterLdd(LddOps *ops);
+s32 cellUsbdUnregisterLdd(LddOps *ops);
+void *cellUsbdScanStaticDescriptor(s32 dev_id, void *ptr, u8 type);
+s32 cellMouseInit(u32 max);
+s32 cellMouseGetInfo(mouseInfo *info);
 
-          static vsh_plugin_thread worker;
+#define MAXSEEN 16
+typedef struct { u16 vid, pid; u8 kb, mouse; } Seen;
 
-          static void put(const char *line)
-          {
-              s32 fd;
-              u64 w = 0;
+static vsh_plugin_thread worker;
+static LddOps ops;
+static mouseInfo mi;
+static Seen seen[MAXSEEN];
+static volatile int nseen;
 
-              if (sysLv2FsOpen(LOGPATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND, &fd, 0666, NULL, 0) != 0)
-                  return;
-              sysLv2FsWrite(fd, line, strlen(line), &w);
-              sysLv2FsClose(fd);
-          }
+/* Only looks at the device and always refuses it, so nothing is taken over. */
+static s32 on_probe(s32 dev_id)
+{
+    u8 *dd, *d = NULL;
+    Seen s;
 
-          static void run(vsh_plugin_thread *t)
-          {
-              KbInfo ki, pki;
-              mouseInfo mi, pmi;
-              KbData kd;
-              char line[200];
-              int i, tick = 0, changed, have_prev = 0;
-              u32 ks = 9, kinfo = 9, ms = 9, minfo = 9;
+    memset(&s, 0, sizeof(s));
+    dd = cellUsbdScanStaticDescriptor(dev_id, NULL, 1);
+    if (dd == NULL)
+        return -1;
+    s.vid = dd[8] | (dd[9] << 8);
+    s.pid = dd[10] | (dd[11] << 8);
+    while ((d = cellUsbdScanStaticDescriptor(dev_id, d, 0)) != NULL) {
+        if (d[1] == 4 && d[5] == 3) {
+            if (d[7] == 1) s.kb = 1;
+            if (d[7] == 2) s.mouse = 1;
+        }
+    }
+    if (nseen < MAXSEEN) {
+        seen[nseen] = s;
+        nseen++;
+    }
+    return -1;
+}
 
-              for (i = 0; i < 100 && !vshPluginShouldStop(t); i++)
-                  sysUsleep(100 * 1000);
-              if (vshPluginShouldStop(t))
-                  return;
+static s32 on_attach(s32 dev_id) { return -1; }
+static s32 on_detach(s32 dev_id) { return 0; }
 
-              cellKbInit(7);
-              cellMouseInit(2);
-              put("--- inicio del registro ---\n");
+static void run(vsh_plugin_thread *t)
+{
+    char text[128];
+    int i, shown = 0, ticks = 0;
+    s32 r;
 
-              while (!vshPluginShouldStop(t)) {
-                  int keys = -1;
+    for (i = 0; i < 100 && !vshPluginShouldStop(t); i++)
+        sysUsleep(100 * 1000);
+    if (vshPluginShouldStop(t))
+        return;
 
-                  memset(&ki, 0, sizeof(ki));
-                  memset(&mi, 0, sizeof(mi));
-                  cellKbGetInfo(&ki);
-                  cellMouseGetInfo(&mi);
-                  if (ki.status[0] == 1) {
-                      memset(&kd, 0, sizeof(kd));
-                      if (cellKbRead(0, &kd) == 0)
-                          keys = kd.nb_keycode;
-                  }
+    cellMouseInit(2);
+    ops.name = "universal";
+    ops.probe = (opd32 *)__get_opd32(on_probe);
+    ops.attach = (opd32 *)__get_opd32(on_attach);
+    ops.detach = (opd32 *)__get_opd32(on_detach);
+    r = cellUsbdRegisterLdd(&ops);
+    snprintf(text, sizeof(text), "UNIVERSAL listo (%08x). Desconecta y conecta el teclado", (unsigned)r);
+    vshNotify(text);
 
-                  changed = !have_prev || ki.status[0] != ks || ki.info != kinfo || mi.status[0] != ms || mi.info != minfo;
-                  if (changed || tick % 20 == 0) {
-                      snprintf(line, sizeof(line),
-                          "t=%ds teclado: conectado=%u status=%u info=0x%x teclas=%d | raton: conectado=%u status=%u info=0x%x\n",
-                          tick / 2, (unsigned)ki.connected, (unsigned)ki.status[0], (unsigned)ki.info, keys,
-                          (unsigned)mi.connected, (unsigned)mi.status[0], (unsigned)mi.info);
-                      put(line);
-                  }
-                  ks = ki.status[0];
-                  kinfo = ki.info;
-                  ms = mi.status[0];
-                  minfo = mi.info;
-                  have_prev = 1;
-                  tick++;
-                  sysUsleep(500 * 1000);
-              }
-              put("--- fin del registro ---\n");
-          }
+    while (!vshPluginShouldStop(t)) {
+        if (shown < nseen) {
+            Seen *s = &seen[shown++];
+            snprintf(text, sizeof(text), "UNIVERSAL %04x:%04x teclado %d raton %d", s->vid, s->pid, s->kb, s->mouse);
+            vshNotify(text);
+            for (i = 0; i < 50 && !vshPluginShouldStop(t); i++)
+                sysUsleep(100 * 1000);
+        }
+        /* The system mouse driver also reports the ids: show them every 30 s. */
+        if (++ticks >= 300) {
+            ticks = 0;
+            memset(&mi, 0, sizeof(mi));
+            cellMouseGetInfo(&mi);
+            if (mi.status[0] == 1) {
+                snprintf(text, sizeof(text), "UNIVERSAL raton del sistema %04x:%04x", mi.vendor_id[0], mi.product_id[0]);
+                vshNotify(text);
+            }
+        }
+        sysUsleep(100 * 1000);
+    }
+    if (r == 0)
+        cellUsbdUnregisterLdd(&ops);
+}
 
-          int plugin_start(size_t args, void *argp)
-          {
-              vshPluginThreadStart(&worker, run, 1000, 0x4000, "inlog");
-              return SYS_PRX_RESIDENT;
-          }
+int plugin_start(size_t args, void *argp)
+{
+    vshPluginThreadStart(&worker, run, 1000, 0x4000, "universal");
+    return SYS_PRX_RESIDENT;
+}
 
-          int plugin_stop(size_t args, void *argp)
-          {
-              vshPluginThreadStop(&worker);
-              return SYS_PRX_STOP_OK;
-          }
-          FIN
-      - name: Compilar
-        run: |
-          mkdir out
-          docker run --rm -v "$PWD/inlog:/src" -v "$PWD/out:/out" --entrypoint sh hldtux/ps3dev -ec '
-            if command -v apt-get >/dev/null; then
-              apt-get update
-              apt-get install -y git build-essential libelf-dev libgmp-dev libssl-dev zlib1g-dev python3
-            else
-              apk add git build-base elfutils-dev gmp-dev openssl-dev zlib-dev python3 bash
-            fi
-            export PS3DEV=${PS3DEV:-/usr/local/ps3dev}
-            export PSL1GHT=${PSL1GHT:-$PS3DEV}
-            export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin
-            git clone --depth 1 https://github.com/ps3dev/PSL1GHT /tmp/p
-            cd /tmp/p
-            make install-ctrl && make && make install
-            cd /src
-            make
-            cp inlog.sprx /out/
-          '
-      - uses: actions/upload-artifact@v4
-        with:
-          name: inlog
-          path: out/
-          if-no-files-found: error
+int plugin_stop(size_t args, void *argp)
+{
+    vshPluginThreadStop(&worker);
+    return SYS_PRX_STOP_OK;
+}
