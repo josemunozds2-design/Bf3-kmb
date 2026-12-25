@@ -15,16 +15,19 @@ jobs:
           #include <stdio.h>
           #include <string.h>
           #include <ppu-asm.h>
+          #include <ppu-lv2.h>
           #include <sys/moduleexport.h>
           #include <sys/systime.h>
           #include <vsh/vsh.h>
           #include <vsh/plugin.h>
-          #include <usb/usb.h>
-          #include <io/mouse.h>
+          #include <io/pad.h>
 
-          SYS_MODULE_INFO(universal, 0, 1, 0);
+          SYS_MODULE_INFO(rawmouse, 0, 1, 0);
           SYS_MODULE_START(plugin_start);
           SYS_MODULE_STOP(plugin_stop);
+
+          #define MOUSE_VID 0x3151
+          #define MOUSE_PID 0x3021
 
           typedef struct {
               const char *name ATTRIBUTE_PRXPTR;
@@ -33,96 +36,257 @@ jobs:
               opd32 *detach ATTRIBUTE_PRXPTR;
           } LddOps;
 
-          s32 cellUsbdRegisterLdd(LddOps *ops);
-          s32 cellUsbdUnregisterLdd(LddOps *ops);
+          s32 cellUsbdRegisterExtraLdd2(LddOps *ops, u16 vid, u16 pid_min, u16 pid_max);
+          s32 cellUsbdUnregisterExtraLdd(LddOps *ops);
           void *cellUsbdScanStaticDescriptor(s32 dev_id, void *ptr, u8 type);
-          s32 cellMouseInit(u32 max);
-          s32 cellMouseGetInfo(mouseInfo *info);
+          s32 cellUsbdOpenPipe(s32 dev_id, void *ep);
+          s32 cellUsbdClosePipe(s32 pipe);
+          s32 cellUsbdInterruptTransfer(s32 pipe, void *buf, s32 len, opd32 *cb, void *arg);
 
-          #define MAXSEEN 16
-          typedef struct { u16 vid, pid; u8 kb, mouse; } Seen;
+          s32 cellPadLddRegisterController(void);
+          s32 cellPadLddUnregisterController(s32 handle);
+          s32 cellPadLddGetPortNo(s32 handle);
+          s32 cellPadLddDataInsert(s32 handle, padData *data);
+          s32 cellPadSetPortSetting(u32 port, u32 setting);
 
           static vsh_plugin_thread worker;
           static LddOps ops;
-          static mouseInfo mi;
-          static Seen seen[MAXSEEN];
-          static volatile int nseen;
+          static int registered;
 
-          /* Only looks at the device and always refuses it, so nothing is taken over. */
-          static s32 on_probe(s32 dev_id)
+          static volatile s32 g_dev = -1;
+          static volatile s32 g_pipe = -1;
+          static volatile s32 g_closing;
+          static volatile s32 g_acc_x, g_acc_y;
+          static volatile u8 g_buttons;
+          static volatile s32 g_reports;
+          static volatile s32 g_errors;
+          static volatile s32 g_last_err;
+          static volatile s32 g_in_len = 8;
+          static u8 g_buf[64] __attribute__((aligned(16)));
+          static u8 g_first[8];
+          static volatile s32 g_first_ok;
+
+          static void submit_read(void);
+
+          static void on_read(s32 result, s32 count, void *arg)
           {
-              u8 *dd, *d = NULL;
-              Seen s;
-
-              memset(&s, 0, sizeof(s));
-              dd = cellUsbdScanStaticDescriptor(dev_id, NULL, 1);
-              if (dd == NULL)
-                  return -1;
-              s.vid = dd[8] | (dd[9] << 8);
-              s.pid = dd[10] | (dd[11] << 8);
-              while ((d = cellUsbdScanStaticDescriptor(dev_id, d, 0)) != NULL) {
-                  if (d[1] == 4 && d[5] == 3) {
-                      if (d[7] == 1) s.kb = 1;
-                      if (d[7] == 2) s.mouse = 1;
+              (void)arg;
+              if (g_closing)
+                  return;
+              if (result == 0 && count >= 3) {
+                  if (!g_first_ok) {
+                      memcpy(g_first, g_buf, 8);
+                      g_first_ok = 1;
                   }
+                  g_buttons = g_buf[0];
+                  g_acc_x += (s8)g_buf[1];
+                  g_acc_y += (s8)g_buf[2];
+                  g_reports++;
+              } else {
+                  g_errors++;
+                  g_last_err = result;
+                  if (g_errors > 200)
+                      return;
               }
-              if (nseen < MAXSEEN) {
-                  seen[nseen] = s;
-                  nseen++;
-              }
-              return -1;
+              submit_read();
           }
 
-          static s32 on_attach(s32 dev_id) { return -1; }
-          static s32 on_detach(s32 dev_id) { return 0; }
+          static void submit_read(void)
+          {
+              s32 r;
+
+              if (g_closing || g_pipe < 0)
+                  return;
+              r = cellUsbdInterruptTransfer(g_pipe, g_buf, g_in_len, (opd32 *)__get_opd32(on_read), NULL);
+              if (r != 0) {
+                  g_last_err = r;
+                  g_errors++;
+              }
+          }
+
+          static s32 on_probe(s32 dev_id)
+          {
+              (void)dev_id;
+              return 0;
+          }
+
+          static s32 on_attach(s32 dev_id)
+          {
+              u8 *d = NULL;
+              u8 *ep = NULL;
+              int first_if = 1, in_first = 0;
+              s32 p;
+
+              g_dev = dev_id;
+              while ((d = (u8 *)cellUsbdScanStaticDescriptor(dev_id, d, 0)) != NULL) {
+                  if (d[1] == 4) {
+                      if (first_if) {
+                          in_first = 1;
+                          first_if = 0;
+                      } else {
+                          in_first = 0;
+                      }
+                  } else if (d[1] == 5 && in_first && ep == NULL) {
+                      if ((d[3] & 3) == 3 && (d[2] & 0x80))
+                          ep = d;
+                  }
+              }
+              if (ep == NULL)
+                  return -1;
+              g_in_len = ep[4] | (ep[5] << 8);
+              if (g_in_len <= 0 || g_in_len > 64)
+                  g_in_len = 8;
+              p = cellUsbdOpenPipe(dev_id, ep);
+              if (p < 0) {
+                  g_last_err = p;
+                  return -1;
+              }
+              g_pipe = p;
+              g_closing = 0;
+              submit_read();
+              return 0;
+          }
+
+          static s32 on_detach(s32 dev_id)
+          {
+              (void)dev_id;
+              g_closing = 1;
+              if (g_pipe >= 0)
+                  cellUsbdClosePipe(g_pipe);
+              g_pipe = -1;
+              g_dev = -1;
+              return 0;
+          }
+
+          static s32 sc_register(void *data, s32 *handle, u8 type, u32 cap)
+          {
+              lv2syscall4(574, (u64)(uintptr_t)data, (u64)(uintptr_t)handle, type, cap);
+              return_to_user_prog(s32);
+          }
+
+          static s32 sc_insert_mode(s32 handle, u16 addr, u32 *mode, u8 size)
+          {
+              lv2syscall4(573, (u64)(u32)handle, addr, (u64)(uintptr_t)mode, size);
+              return_to_user_prog(s32);
+          }
+
+          static u8 reg_data[0x114];
+          static s32 pad = -1;
+
+          static int wait_ms(vsh_plugin_thread *t, int ms)
+          {
+              for (; ms > 0 && !vshPluginShouldStop(t); ms -= 50)
+                  sysUsleep(50 * 1000);
+              return !vshPluginShouldStop(t);
+          }
+
+          static u8 clamp_axis(s32 v)
+          {
+              v += 128;
+              return (u8)(v < 0 ? 0 : v > 255 ? 255 : v);
+          }
+
+          static void press(padData *d, int group, u16 bit, int pressure, int on)
+          {
+              if (!on)
+                  return;
+              d->button[group] |= bit;
+              if (pressure >= 0)
+                  d->button[pressure] = 0xff;
+          }
 
           static void run(vsh_plugin_thread *t)
           {
               char text[128];
-              int i, shown = 0, ticks = 0;
-              s32 r;
+              u32 mode = 1;
+              s32 h = -1, port, r;
+              int ticks = 0;
 
-              for (i = 0; i < 100 && !vshPluginShouldStop(t); i++)
-                  sysUsleep(100 * 1000);
-              if (vshPluginShouldStop(t))
+              if (!wait_ms(t, 10000))
                   return;
 
-              cellMouseInit(2);
-              ops.name = "universal";
+              ops.name = "rawmouse";
               ops.probe = (opd32 *)__get_opd32(on_probe);
               ops.attach = (opd32 *)__get_opd32(on_attach);
               ops.detach = (opd32 *)__get_opd32(on_detach);
-              r = cellUsbdRegisterLdd(&ops);
-              snprintf(text, sizeof(text), "UNIVERSAL listo (%08x). Desconecta y conecta el teclado", (unsigned)r);
+              r = cellUsbdRegisterExtraLdd2(&ops, MOUSE_VID, MOUSE_PID, MOUSE_PID);
+              registered = (r == 0);
+
+              memset(reg_data, 0, sizeof(reg_data));
+              sc_register(reg_data, &h, 5, 0xFFFF << 1);
+              wait_ms(t, 100);
+              if (h < 0)
+                  h = cellPadLddRegisterController();
+              if (h < 0) {
+                  vshNotify("RAWMOUSE error al crear el mando");
+                  goto done;
+              }
+              pad = h;
+              sc_insert_mode(pad, 0x100, &mode, 4);
+              port = cellPadLddGetPortNo(pad);
+              if (port >= 0)
+                  cellPadSetPortSetting((u32)port, PAD_SETTINGS_PRESS_ON | PAD_SETTINGS_SENSOR_ON);
+
+              snprintf(text, sizeof(text), "RAWMOUSE registro %08x, mando %d", (unsigned)r, (int)port + 1);
               vshNotify(text);
 
               while (!vshPluginShouldStop(t)) {
-                  if (shown < nseen) {
-                      Seen *s = &seen[shown++];
-                      snprintf(text, sizeof(text), "UNIVERSAL %04x:%04x teclado %d raton %d", s->vid, s->pid, s->kb, s->mouse);
-                      vshNotify(text);
-                      for (i = 0; i < 50 && !vshPluginShouldStop(t); i++)
-                          sysUsleep(100 * 1000);
+                  padData d;
+                  s32 ax, ay;
+                  u8 b;
+
+                  ax = g_acc_x;
+                  ay = g_acc_y;
+                  g_acc_x = 0;
+                  g_acc_y = 0;
+                  b = g_buttons;
+
+                  if (pad >= 0) {
+                      s32 sx = ax * 3, sy = ay * 3;
+                      memset(&d, 0, sizeof(d));
+                      d.len = 24;
+                      if (sx > 127) sx = 127;
+                      if (sx < -127) sx = -127;
+                      if (sy > 127) sy = 127;
+                      if (sy < -127) sy = -127;
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_X] = 0x80;
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y] = 0x80;
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X] = clamp_axis(sx);
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y] = clamp_axis(sy);
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_X] = 0x200;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_Y] = 0x200;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_Z] = 0x200;
+                      d.button[PAD_BUTTON_OFFSET_SENSOR_G] = 0x200;
+                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_R1, PAD_BUTTON_OFFSET_PRESS_R1, b & 1);
+                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_L1, PAD_BUTTON_OFFSET_PRESS_L1, b & 2);
+                      press(&d, PAD_BUTTON_OFFSET_DIGITAL1, PAD_CTRL_R3, -1, b & 4);
+                      cellPadLddDataInsert(pad, &d);
                   }
-                  /* The system mouse driver also reports the ids: show them every 30 s. */
-                  if (++ticks >= 300) {
+
+                  if (++ticks >= 500) {
                       ticks = 0;
-                      memset(&mi, 0, sizeof(mi));
-                      cellMouseGetInfo(&mi);
-                      if (mi.status[0] == 1) {
-                          snprintf(text, sizeof(text), "UNIVERSAL raton del sistema %04x:%04x", mi.vendor_id[0], mi.product_id[0]);
-                          vshNotify(text);
+                      if (g_first_ok) {
+                          snprintf(text, sizeof(text), "RAWMOUSE %02x %02x %02x %02x reportes %d err %d",
+                                   g_first[0], g_first[1], g_first[2], g_first[3], (int)g_reports, (int)g_errors);
+                      } else {
+                          snprintf(text, sizeof(text), "RAWMOUSE sin reportes, err %d, pipe %d", (int)g_last_err, (int)g_pipe);
                       }
+                      vshNotify(text);
                   }
-                  sysUsleep(100 * 1000);
+                  sysUsleep(10 * 1000);
               }
-              if (r == 0)
-                  cellUsbdUnregisterLdd(&ops);
+
+          done:
+              if (registered)
+                  cellUsbdUnregisterExtraLdd(&ops);
+              if (pad >= 0)
+                  cellPadLddUnregisterController(pad);
+              pad = -1;
           }
 
           int plugin_start(size_t args, void *argp)
           {
-              vshPluginThreadStart(&worker, run, 1000, 0x4000, "universal");
+              vshPluginThreadStart(&worker, run, 1000, 0x4000, "rawmouse");
               return SYS_PRX_RESIDENT;
           }
 
@@ -132,9 +296,9 @@ jobs:
               return SYS_PRX_STOP_OK;
           }
           FIN
-          sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= universal/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= cellUsbd sys_io/' Makefile
-          printf '%s\n' cellMouseInit cellMouseGetInfo > stub/sys_io/sys_io.nids
-          printf '%s\n' cellUsbdRegisterLdd cellUsbdUnregisterLdd cellUsbdScanStaticDescriptor > stub/cellUsbd/cellUsbd.nids
+          sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= rawmouse/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= cellUsbd sys_io/' Makefile
+          printf '%s\n' cellPadLddRegisterController cellPadLddUnregisterController cellPadLddGetPortNo cellPadLddDataInsert cellPadSetPortSetting > stub/sys_io/sys_io.nids
+          printf '%s\n' cellUsbdRegisterExtraLdd2 cellUsbdUnregisterExtraLdd cellUsbdScanStaticDescriptor cellUsbdOpenPipe cellUsbdClosePipe cellUsbdInterruptTransfer > stub/cellUsbd/cellUsbd.nids
       - name: Compilar
         run: |
           mkdir out
@@ -153,10 +317,10 @@ jobs:
             make install-ctrl && make && make install
             cd /src
             make
-            cp universal.sprx /out/
+            cp rawmouse.sprx /out/
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: universal
+          name: rawmouse
           path: out/
           if-no-files-found: error
