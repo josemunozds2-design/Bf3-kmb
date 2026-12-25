@@ -14,149 +14,43 @@ jobs:
           cat > src/main.c <<'FIN'
           #include <stdio.h>
           #include <string.h>
-          #include <ppu-asm.h>
           #include <ppu-lv2.h>
           #include <sys/moduleexport.h>
           #include <sys/systime.h>
           #include <vsh/vsh.h>
           #include <vsh/plugin.h>
+          #include <io/kb.h>
           #include <io/pad.h>
 
-          SYS_MODULE_INFO(rawmouse, 0, 1, 0);
+          SYS_MODULE_INFO(kbd2pad, 0, 1, 0);
           SYS_MODULE_START(plugin_start);
           SYS_MODULE_STOP(plugin_stop);
-
-          #define MOUSE_VID 0x3151
-          #define MOUSE_PID 0x3021
-
-          typedef struct {
-              const char *name ATTRIBUTE_PRXPTR;
-              opd32 *probe ATTRIBUTE_PRXPTR;
-              opd32 *attach ATTRIBUTE_PRXPTR;
-              opd32 *detach ATTRIBUTE_PRXPTR;
-          } LddOps;
-
-          s32 cellUsbdRegisterExtraLdd2(LddOps *ops, u16 vid, u16 pid_min, u16 pid_max);
-          s32 cellUsbdUnregisterExtraLdd(LddOps *ops);
-          void *cellUsbdScanStaticDescriptor(s32 dev_id, void *ptr, u8 type);
-          s32 cellUsbdOpenPipe(s32 dev_id, void *ep);
-          s32 cellUsbdClosePipe(s32 pipe);
-          s32 cellUsbdInterruptTransfer(s32 pipe, void *buf, s32 len, opd32 *cb, void *arg);
 
           s32 cellPadLddRegisterController(void);
           s32 cellPadLddUnregisterController(s32 handle);
           s32 cellPadLddGetPortNo(s32 handle);
           s32 cellPadLddDataInsert(s32 handle, padData *data);
           s32 cellPadSetPortSetting(u32 port, u32 setting);
+          s32 cellKbInit(u32 max);
+          s32 cellKbGetInfo(KbInfo *info);
+          s32 cellKbRead(u32 port, KbData *data);
+          s32 cellKbSetReadMode(u32 port, u32 mode);
+          s32 cellKbSetCodeType(u32 port, u32 type);
+          s32 cellKbGetConfiguration(u32 port, KbConfig *config);
+
+          /* codigos HID del teclado */
+          #define KEY_A     0x04
+          #define KEY_D     0x07
+          #define KEY_W     0x1A
+          #define KEY_S     0x16
+
+          #define NKB 7
 
           static vsh_plugin_thread worker;
-          static LddOps ops;
-          static int registered;
-
-          static volatile s32 g_dev = -1;
-          static volatile s32 g_pipe = -1;
-          static volatile s32 g_closing;
-          static volatile s32 g_acc_x, g_acc_y;
-          static volatile u8 g_buttons;
-          static volatile s32 g_reports;
-          static volatile s32 g_errors;
-          static volatile s32 g_last_err;
-          static volatile s32 g_in_len = 8;
-          static u8 g_buf[64] __attribute__((aligned(16)));
-          static u8 g_first[8];
-          static volatile s32 g_first_ok;
-
-          static void submit_read(void);
-
-          static void on_read(s32 result, s32 count, void *arg)
-          {
-              (void)arg;
-              if (g_closing)
-                  return;
-              if (result == 0 && count >= 3) {
-                  if (!g_first_ok) {
-                      memcpy(g_first, g_buf, 8);
-                      g_first_ok = 1;
-                  }
-                  g_buttons = g_buf[0];
-                  g_acc_x += (s8)g_buf[1];
-                  g_acc_y += (s8)g_buf[2];
-                  g_reports++;
-              } else {
-                  g_errors++;
-                  g_last_err = result;
-                  if (g_errors > 200)
-                      return;
-              }
-              submit_read();
-          }
-
-          static void submit_read(void)
-          {
-              s32 r;
-
-              if (g_closing || g_pipe < 0)
-                  return;
-              r = cellUsbdInterruptTransfer(g_pipe, g_buf, g_in_len, (opd32 *)__get_opd32(on_read), NULL);
-              if (r != 0) {
-                  g_last_err = r;
-                  g_errors++;
-              }
-          }
-
-          static s32 on_probe(s32 dev_id)
-          {
-              (void)dev_id;
-              return 0;
-          }
-
-          static s32 on_attach(s32 dev_id)
-          {
-              u8 *d = NULL;
-              u8 *ep = NULL;
-              int first_if = 1, in_first = 0;
-              s32 p;
-
-              g_dev = dev_id;
-              while ((d = (u8 *)cellUsbdScanStaticDescriptor(dev_id, d, 0)) != NULL) {
-                  if (d[1] == 4) {
-                      if (first_if) {
-                          in_first = 1;
-                          first_if = 0;
-                      } else {
-                          in_first = 0;
-                      }
-                  } else if (d[1] == 5 && in_first && ep == NULL) {
-                      if ((d[3] & 3) == 3 && (d[2] & 0x80))
-                          ep = d;
-                  }
-              }
-              if (ep == NULL)
-                  return -1;
-              g_in_len = ep[4] | (ep[5] << 8);
-              if (g_in_len <= 0 || g_in_len > 64)
-                  g_in_len = 8;
-              p = cellUsbdOpenPipe(dev_id, ep);
-              if (p < 0) {
-                  g_last_err = p;
-                  return -1;
-              }
-              g_pipe = p;
-              g_closing = 0;
-              submit_read();
-              return 0;
-          }
-
-          static s32 on_detach(s32 dev_id)
-          {
-              (void)dev_id;
-              g_closing = 1;
-              if (g_pipe >= 0)
-                  cellUsbdClosePipe(g_pipe);
-              g_pipe = -1;
-              g_dev = -1;
-              return 0;
-          }
+          static u8 reg_data[0x114];
+          static s32 pad = -1;
+          static KbInfo kbi;
+          static KbData kd;
 
           static s32 sc_register(void *data, s32 *handle, u8 type, u32 cap)
           {
@@ -170,9 +64,6 @@ jobs:
               return_to_user_prog(s32);
           }
 
-          static u8 reg_data[0x114];
-          static s32 pad = -1;
-
           static int wait_ms(vsh_plugin_thread *t, int ms)
           {
               for (; ms > 0 && !vshPluginShouldStop(t); ms -= 50)
@@ -180,37 +71,18 @@ jobs:
               return !vshPluginShouldStop(t);
           }
 
-          static u8 clamp_axis(s32 v)
-          {
-              v += 128;
-              return (u8)(v < 0 ? 0 : v > 255 ? 255 : v);
-          }
-
-          static void press(padData *d, int group, u16 bit, int pressure, int on)
-          {
-              if (!on)
-                  return;
-              d->button[group] |= bit;
-              if (pressure >= 0)
-                  d->button[pressure] = 0xff;
-          }
-
           static void run(vsh_plugin_thread *t)
           {
               char text[128];
               u32 mode = 1;
-              s32 h = -1, port, r;
-              int ticks = 0;
+              s32 h = -1, port, p;
+              int ticks = 0, i;
+              int k_left = 0, k_right = 0, k_up = 0, k_down = 0;
+              u32 last_key = 0;
+              int nkeys = 0;
 
-              if (!wait_ms(t, 10000))
+              if (!wait_ms(t, 3000))
                   return;
-
-              ops.name = "rawmouse";
-              ops.probe = (opd32 *)__get_opd32(on_probe);
-              ops.attach = (opd32 *)__get_opd32(on_attach);
-              ops.detach = (opd32 *)__get_opd32(on_detach);
-              r = cellUsbdRegisterExtraLdd2(&ops, MOUSE_VID, MOUSE_PID, MOUSE_PID);
-              registered = (r == 0);
 
               memset(reg_data, 0, sizeof(reg_data));
               sc_register(reg_data, &h, 5, 0xFFFF << 1);
@@ -218,8 +90,8 @@ jobs:
               if (h < 0)
                   h = cellPadLddRegisterController();
               if (h < 0) {
-                  vshNotify("RAWMOUSE error al crear el mando");
-                  goto done;
+                  vshNotify("KBD2PAD error al crear el mando");
+                  return;
               }
               pad = h;
               sc_insert_mode(pad, 0x100, &mode, 4);
@@ -227,58 +99,63 @@ jobs:
               if (port >= 0)
                   cellPadSetPortSetting((u32)port, PAD_SETTINGS_PRESS_ON | PAD_SETTINGS_SENSOR_ON);
 
-              snprintf(text, sizeof(text), "RAWMOUSE registro %08x, mando %d", (unsigned)r, (int)port + 1);
+              cellKbInit(NKB);
+              snprintf(text, sizeof(text), "KBD2PAD listo, mando %d", (int)port + 1);
               vshNotify(text);
 
               while (!vshPluginShouldStop(t)) {
-                  padData d;
-                  s32 ax, ay;
-                  u8 b;
+                  k_left = k_right = k_up = k_down = 0;
+                  nkeys = 0;
 
-                  ax = g_acc_x;
-                  ay = g_acc_y;
-                  g_acc_x = 0;
-                  g_acc_y = 0;
-                  b = g_buttons;
+                  memset(&kbi, 0, sizeof(kbi));
+                  cellKbGetInfo(&kbi);
+                  for (p = 0; p < NKB; p++) {
+                      KbConfig cfg;
+                      if (kbi.status[p] != 1)
+                          continue;
+                      memset(&cfg, 0xff, sizeof(cfg));
+                      cellKbGetConfiguration(p, &cfg);
+                      if (cfg.rmode != 1)
+                          cellKbSetReadMode(p, 1);
+                      if (cfg.codetype != 0)
+                          cellKbSetCodeType(p, 0);
+                      memset(&kd, 0, sizeof(kd));
+                      if (cellKbRead(p, &kd) == 0 && kd.nb_keycode > 0) {
+                          for (i = 0; i < kd.nb_keycode && i < MAX_KEYCODES; i++) {
+                              u32 k = kd.keycode[i] & 0xff;
+                              nkeys++;
+                              last_key = k;
+                              if (k == KEY_A) k_left = 1;
+                              if (k == KEY_D) k_right = 1;
+                              if (k == KEY_W) k_up = 1;
+                              if (k == KEY_S) k_down = 1;
+                          }
+                      }
+                  }
 
                   if (pad >= 0) {
-                      s32 sx = ax * 3, sy = ay * 3;
+                      padData d;
                       memset(&d, 0, sizeof(d));
                       d.len = 24;
-                      if (sx > 127) sx = 127;
-                      if (sx < -127) sx = -127;
-                      if (sy > 127) sy = 127;
-                      if (sy < -127) sy = -127;
-                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_X] = 0x80;
-                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y] = 0x80;
-                      d.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X] = clamp_axis(sx);
-                      d.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y] = clamp_axis(sy);
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_X] = k_left ? 0x00 : k_right ? 0xff : 0x80;
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y] = k_up ? 0x00 : k_down ? 0xff : 0x80;
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_X] = 0x80;
+                      d.button[PAD_BUTTON_OFFSET_ANALOG_RIGHT_Y] = 0x80;
                       d.button[PAD_BUTTON_OFFSET_SENSOR_X] = 0x200;
                       d.button[PAD_BUTTON_OFFSET_SENSOR_Y] = 0x200;
                       d.button[PAD_BUTTON_OFFSET_SENSOR_Z] = 0x200;
                       d.button[PAD_BUTTON_OFFSET_SENSOR_G] = 0x200;
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_R1, PAD_BUTTON_OFFSET_PRESS_R1, b & 1);
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL2, PAD_CTRL_L1, PAD_BUTTON_OFFSET_PRESS_L1, b & 2);
-                      press(&d, PAD_BUTTON_OFFSET_DIGITAL1, PAD_CTRL_R3, -1, b & 4);
                       cellPadLddDataInsert(pad, &d);
                   }
 
-                  if (++ticks >= 500) {
+                  if (++ticks >= 625) {
                       ticks = 0;
-                      if (g_first_ok) {
-                          snprintf(text, sizeof(text), "RAWMOUSE %02x %02x %02x %02x reportes %d err %d",
-                                   g_first[0], g_first[1], g_first[2], g_first[3], (int)g_reports, (int)g_errors);
-                      } else {
-                          snprintf(text, sizeof(text), "RAWMOUSE sin reportes, err %d, pipe %d", (int)g_last_err, (int)g_pipe);
-                      }
+                      snprintf(text, sizeof(text), "KBD2PAD teclas %d, ultima %02x", nkeys, (unsigned)last_key);
                       vshNotify(text);
                   }
-                  sysUsleep(10 * 1000);
+                  sysUsleep(8 * 1000);
               }
 
-          done:
-              if (registered)
-                  cellUsbdUnregisterExtraLdd(&ops);
               if (pad >= 0)
                   cellPadLddUnregisterController(pad);
               pad = -1;
@@ -286,7 +163,7 @@ jobs:
 
           int plugin_start(size_t args, void *argp)
           {
-              vshPluginThreadStart(&worker, run, 1000, 0x4000, "rawmouse");
+              vshPluginThreadStart(&worker, run, 1000, 0x4000, "kbd2pad");
               return SYS_PRX_RESIDENT;
           }
 
@@ -296,9 +173,8 @@ jobs:
               return SYS_PRX_STOP_OK;
           }
           FIN
-          sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= rawmouse/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= cellUsbd sys_io/' Makefile
-          printf '%s\n' cellPadLddRegisterController cellPadLddUnregisterController cellPadLddGetPortNo cellPadLddDataInsert cellPadSetPortSetting > stub/sys_io/sys_io.nids
-          printf '%s\n' cellUsbdRegisterExtraLdd2 cellUsbdUnregisterExtraLdd cellUsbdScanStaticDescriptor cellUsbdOpenPipe cellUsbdClosePipe cellUsbdInterruptTransfer > stub/cellUsbd/cellUsbd.nids
+          sed -i -e 's/^TARGET\([[:space:]]*\):=.*/TARGET\1:= kbd2pad/' -e 's/^STUBLIBS\([[:space:]]*\):=.*/STUBLIBS\1:= sys_io/' Makefile
+          printf '%s\n' cellPadLddRegisterController cellPadLddUnregisterController cellPadLddGetPortNo cellPadLddDataInsert cellPadSetPortSetting cellKbInit cellKbGetInfo cellKbRead cellKbSetReadMode cellKbSetCodeType cellKbGetConfiguration > stub/sys_io/sys_io.nids
       - name: Compilar
         run: |
           mkdir out
@@ -317,10 +193,10 @@ jobs:
             make install-ctrl && make && make install
             cd /src
             make
-            cp rawmouse.sprx /out/
+            cp kbd2pad.sprx /out/
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: rawmouse
+          name: kbd2pad
           path: out/
           if-no-files-found: error
